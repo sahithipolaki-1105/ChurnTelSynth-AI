@@ -4,8 +4,77 @@
 
 const API_BASE = '/api';
 
+function extractErrorMessage(errorData, fallback) {
+  if (!errorData || !errorData.detail) return fallback;
+  if (typeof errorData.detail === 'string') return errorData.detail;
+  if (Array.isArray(errorData.detail) && errorData.detail.length > 0) {
+    return errorData.detail
+      .map((item) => {
+        const msg = item?.msg || 'Invalid input';
+        return msg.replace(/^Value error,\s*/i, '');
+      })
+      .join(' ');
+  }
+  return fallback;
+}
+
+export async function registerUser({ full_name, email, password }) {
+  const res = await fetch(`${API_BASE}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ full_name, email, password }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, 'Registration failed'));
+  }
+  return data;
+}
+
+export async function loginUser({ email, password }) {
+  const res = await fetch(`${API_BASE}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ email, password }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, 'Login failed'));
+  }
+  return data;
+}
+
+export async function logoutUser() {
+  const res = await fetch(`${API_BASE}/auth/logout`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, 'Logout failed'));
+  }
+  return data;
+}
+
+export async function fetchCurrentUser() {
+  const res = await fetch(`${API_BASE}/auth/me`, {
+    method: 'GET',
+    credentials: 'include',
+  });
+  if (res.status === 401) {
+    return null;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, 'Failed to restore session'));
+  }
+  return data.user || null;
+}
+
 export async function fetchHealth() {
-  const res = await fetch(`${API_BASE}/health`);
+  const res = await fetch(`${API_BASE}/health`, { credentials: 'include' });
   if (!res.ok) throw new Error('Health check failed');
   return res.json();
 }

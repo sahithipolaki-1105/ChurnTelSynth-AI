@@ -6,10 +6,18 @@ import GeneratorPage from './pages/GeneratorPage';
 import PreviewPage from './pages/PreviewPage';
 import AnalyticsPage from './pages/AnalyticsPage';
 import ModelEvaluationPage from './pages/ModelEvaluationPage';
-import { fetchHealth, fetchDatasetSummary } from './services/api';
-import { Sparkles, CheckCircle2 } from 'lucide-react';
+import LoginPage from './pages/LoginPage';
+import RegisterPage from './pages/RegisterPage';
+import { useAuth } from './context/AuthContext';
+import { fetchDatasetSummary } from './services/api';
+import { CheckCircle2, RefreshCw, Radio } from 'lucide-react';
 
 export default function App() {
+  const { user, isAuthenticated, isCheckingAuth, logout } = useAuth();
+  const [authView, setAuthView] = useState('login'); // 'login' | 'register'
+  const [prefilledEmail, setPrefilledEmail] = useState('');
+  const [loginNotice, setLoginNotice] = useState('');
+
   const [activeTab, setActiveTab] = useState('home');
   const [activeRecords, setActiveRecords] = useState(1000);
   const [currentScenario, setCurrentScenario] = useState('mixed_usage');
@@ -37,8 +45,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    loadInitialStatus();
-  }, []);
+    if (isAuthenticated) {
+      loadInitialStatus();
+    }
+  }, [isAuthenticated]);
 
   const handleGenerationSuccess = (res) => {
     if (res?.metadata) {
@@ -48,6 +58,77 @@ export default function App() {
       showToast(`Generated ${res.metadata.record_count.toLocaleString()} records under ${res.metadata.scenario.replace('_', ' ')}!`);
     }
   };
+
+  const handleRegistrationSuccess = (registeredEmail) => {
+    setPrefilledEmail(registeredEmail || '');
+    setLoginNotice('Account created successfully! Please sign in with your credentials.');
+    setAuthView('login');
+  };
+
+  const handleLogout = async () => {
+    await logout();
+    setActiveTab('home');
+    setLoginNotice('');
+    setAuthView('login');
+  };
+
+  if (isCheckingAuth) {
+    return (
+      <div className="auth-page">
+        <div
+          className="glass-card"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: '14px',
+            padding: '36px 44px',
+            textAlign: 'center',
+          }}
+        >
+          <div style={{
+            background: '#2F4156',
+            padding: '12px',
+            borderRadius: '14px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}>
+            <Radio size={26} color="#FFFFFF" />
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: '#2F4156', fontWeight: 700 }}>
+            <RefreshCw size={18} className="spin-animation" color="#567C8D" />
+            <span>Restoring ChurnTelSynth AI session...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    if (authView === 'register') {
+      return (
+        <RegisterPage
+          onNavigateToLogin={() => {
+            setLoginNotice('');
+            setAuthView('login');
+          }}
+          onRegistrationSuccess={handleRegistrationSuccess}
+        />
+      );
+    }
+
+    return (
+      <LoginPage
+        initialEmail={prefilledEmail}
+        noticeMessage={loginNotice}
+        onNavigateToRegister={() => {
+          setLoginNotice('');
+          setAuthView('register');
+        }}
+      />
+    );
+  }
 
   return (
     <div className="app-container">
@@ -66,6 +147,8 @@ export default function App() {
           currentScenario={currentScenario}
           metadata={metadata}
           onGenerateNew={() => setActiveTab('generator')}
+          user={user}
+          onLogout={handleLogout}
         />
 
         {activeTab === 'home' && (
