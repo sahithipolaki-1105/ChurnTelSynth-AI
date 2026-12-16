@@ -31,6 +31,7 @@ function extractErrorMessage(errorData, fallback) {
 async function apiFetch(path, options = {}, { emitUnauthorized = true } = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: 'include',
+    cache: 'no-store',
     ...options,
   });
   if (res.status === 401 && emitUnauthorized) {
