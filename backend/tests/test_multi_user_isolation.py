@@ -264,3 +264,74 @@ def test_complete_cross_user_isolation_between_user_a_and_user_b(isolated_env):
     # User A cannot access User B's dataset_b_id either
     assert client_a.get(f"/api/dataset/summary?dataset_id={dataset_b_id}").status_code == 404
     assert client_a.get(f"/api/dataset/export/csv?dataset_id={dataset_b_id}").status_code == 404
+
+
+def test_regression_1500_vs_2000_records_after_logout_and_relogin(isolated_env):
+    """
+    Exact regression test for the reported two-user bug:
+    1. User A logs in and generates 1,500 records.
+    2. User B logs in (separate client) and generates 2,000 records.
+    3. User A logs out & logs back in (or uses User A's session) and MUST see 1,500 records,
+       not User B's 2,000 records, and must be blocked from accessing User B's dataset ID.
+    """
+    client_a = ASGITestSession(app)
+    client_b = ASGITestSession(app)
+
+    # 1. User A registers, logs in, and generates 1,500 records
+    _register_and_login(client_a, "User Alpha", "alpha.1500@example.com", "AlphaPass123")
+    gen_a = client_a.post(
+        "/api/generate",
+        json={"n_records": 1500, "scenario": "new_plan_launch", "use_gemini": False, "seed": 11},
+    )
+    assert gen_a.status_code == 200
+    dataset_a_id = gen_a.json()["metadata"]["dataset_id"]
+    assert gen_a.json()["metadata"]["record_count"] == 1500
+
+    # User A logs out
+    assert client_a.post("/api/auth/logout").status_code == 200
+
+    # 2. User B registers, logs in, and generates 2,000 records
+    _register_and_login(client_b, "User Beta", "beta.2000@example.com", "BetaPass123")
+    gen_b = client_b.post(
+        "/api/generate",
+        json={"n_records": 2000, "scenario": "low_churn", "use_gemini": False, "seed": 22},
+    )
+    assert gen_b.status_code == 200
+    dataset_b_id = gen_b.json()["metadata"]["dataset_id"]
+    assert gen_b.json()["metadata"]["record_count"] == 2000
+    assert dataset_b_id != dataset_a_id
+
+    # User B logs out
+    assert client_b.post("/api/auth/logout").status_code == 200
+
+    # 3. User A logs in again
+    relogin_a = client_a.post(
+        "/api/auth/login",
+        json={"email": "alpha.1500@example.com", "password": "AlphaPass123"},
+    )
+    assert relogin_a.status_code == 200
+    me_a = client_a.get("/api/auth/me")
+    assert me_a.status_code == 200
+    assert me_a.json()["user"]["email"] == "alpha.1500@example.com"
+
+    # Verify User A sees ONLY their 1,500-record dataset in history, summary, and preview
+    hist_a = client_a.get("/api/datasets").json()["datasets"]
+    assert len(hist_a) == 1
+    assert hist_a[0]["dataset_id"] == dataset_a_id
+    assert hist_a[0]["record_count"] == 1500
+
+    sum_a = client_a.get("/api/dataset/summary")
+    assert sum_a.status_code == 200
+    assert sum_a.json()["metadata"]["dataset_id"] == dataset_a_id
+    assert sum_a.json()["metadata"]["record_count"] == 1500
+    assert sum_a.json()["summary"]["total_customers"] == 1500
+
+    prev_a = client_a.get("/api/dataset/preview?page=1&page_size=25")
+    assert prev_a.status_code == 200
+    assert prev_a.json()["total_records"] == 1500
+    assert prev_a.json()["total_unfiltered"] == 1500
+
+    # Verify User A cannot access User B's 2,000-record dataset ID
+    assert client_a.get(f"/api/dataset/summary?dataset_id={dataset_b_id}").status_code == 404
+    assert client_a.get(f"/api/dataset/preview?dataset_id={dataset_b_id}").status_code == 404
+    assert client_a.get(f"/api/dataset/export/csv?dataset_id={dataset_b_id}").status_code == 404
