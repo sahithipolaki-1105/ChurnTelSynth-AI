@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Sidebar from './components/Sidebar';
 import Navbar from './components/Navbar';
 import HomePage from './pages/HomePage';
@@ -9,7 +9,7 @@ import ModelEvaluationPage from './pages/ModelEvaluationPage';
 import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
 import { useAuth } from './context/AuthContext';
-import { fetchDatasetSummary } from './services/api';
+import { fetchDatasetSummary, fetchUserDatasets } from './services/api';
 import { CheckCircle2, RefreshCw, Radio } from 'lucide-react';
 
 export default function App() {
@@ -19,9 +19,11 @@ export default function App() {
   const [loginNotice, setLoginNotice] = useState('');
 
   const [activeTab, setActiveTab] = useState('home');
-  const [activeRecords, setActiveRecords] = useState(1000);
+  const [activeRecords, setActiveRecords] = useState(0);
   const [currentScenario, setCurrentScenario] = useState('mixed_usage');
   const [metadata, setMetadata] = useState(null);
+  const [datasetHistory, setDatasetHistory] = useState([]);
+  const [selectedDatasetId, setSelectedDatasetId] = useState(null);
   const [toast, setToast] = useState(null);
 
   const showToast = (message) => {
@@ -31,31 +33,86 @@ export default function App() {
     }, 4500);
   };
 
-  const loadInitialStatus = async () => {
+  const clearUserDashboardState = useCallback(() => {
+    setActiveTab('home');
+    setActiveRecords(0);
+    setCurrentScenario('mixed_usage');
+    setMetadata(null);
+    setDatasetHistory([]);
+    setSelectedDatasetId(null);
+    setToast(null);
+  }, []);
+
+  const loadUserDashboardData = useCallback(async (targetDatasetId = null) => {
     try {
-      const summaryRes = await fetchDatasetSummary();
+      const historyRes = await fetchUserDatasets();
+      const items = historyRes?.datasets || [];
+      setDatasetHistory(items);
+
+      if (items.length === 0) {
+        setMetadata(null);
+        setActiveRecords(0);
+        setCurrentScenario('mixed_usage');
+        setSelectedDatasetId(null);
+        return;
+      }
+
+      const effectiveId = targetDatasetId || items[0].dataset_id;
+      setSelectedDatasetId(effectiveId);
+
+      const summaryRes = await fetchDatasetSummary(effectiveId);
       if (summaryRes?.metadata) {
         setMetadata(summaryRes.metadata);
-        setActiveRecords(summaryRes.metadata.record_count || 1000);
+        setActiveRecords(summaryRes.metadata.record_count || 0);
         setCurrentScenario(summaryRes.metadata.scenario || 'mixed_usage');
       }
     } catch (e) {
-      console.warn('Initial fetch using defaults:', e);
+      if (e?.status === 404) {
+        setMetadata(null);
+        setActiveRecords(0);
+      } else {
+        console.warn('Could not load user dataset state:', e);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isAuthenticated && user?.id) {
+      loadUserDashboardData();
+    } else if (!isAuthenticated && !isCheckingAuth) {
+      clearUserDashboardState();
+    }
+  }, [isAuthenticated, user?.id, isCheckingAuth, loadUserDashboardData, clearUserDashboardState]);
+
+  const handleSelectDataset = async (datasetId) => {
+    setSelectedDatasetId(datasetId);
+    try {
+      const summaryRes = await fetchDatasetSummary(datasetId);
+      if (summaryRes?.metadata) {
+        setMetadata(summaryRes.metadata);
+        setActiveRecords(summaryRes.metadata.record_count || 0);
+        setCurrentScenario(summaryRes.metadata.scenario || 'mixed_usage');
+      }
+    } catch (e) {
+      console.warn('Failed to switch dataset:', e);
     }
   };
 
-  useEffect(() => {
-    if (isAuthenticated) {
-      loadInitialStatus();
-    }
-  }, [isAuthenticated]);
-
-  const handleGenerationSuccess = (res) => {
+  const handleGenerationSuccess = async (res) => {
     if (res?.metadata) {
       setMetadata(res.metadata);
       setActiveRecords(res.metadata.record_count);
       setCurrentScenario(res.metadata.scenario);
+      if (res.metadata.dataset_id) {
+        setSelectedDatasetId(res.metadata.dataset_id);
+      }
       showToast(`Generated ${res.metadata.record_count.toLocaleString()} records under ${res.metadata.scenario.replace('_', ' ')}!`);
+      try {
+        const historyRes = await fetchUserDatasets();
+        setDatasetHistory(historyRes?.datasets || []);
+      } catch (e) {
+        console.warn('Failed to refresh dataset history:', e);
+      }
     }
   };
 
@@ -67,7 +124,7 @@ export default function App() {
 
   const handleLogout = async () => {
     await logout();
-    setActiveTab('home');
+    clearUserDashboardState();
     setLoginNotice('');
     setAuthView('login');
   };
@@ -146,6 +203,7 @@ export default function App() {
           activeRecords={activeRecords}
           currentScenario={currentScenario}
           metadata={metadata}
+          selectedDatasetId={selectedDatasetId}
           onGenerateNew={() => setActiveTab('generator')}
           user={user}
           onLogout={handleLogout}
@@ -164,15 +222,28 @@ export default function App() {
         )}
 
         {activeTab === 'preview' && (
-          <PreviewPage activeRecords={activeRecords} />
+          <PreviewPage
+            activeRecords={activeRecords}
+            datasetId={selectedDatasetId}
+            datasetHistory={datasetHistory}
+            onSelectDataset={handleSelectDataset}
+            onNavigateToGenerator={() => setActiveTab('generator')}
+          />
         )}
 
         {activeTab === 'analytics' && (
-          <AnalyticsPage />
+          <AnalyticsPage
+            datasetId={selectedDatasetId}
+            onNavigateToGenerator={() => setActiveTab('generator')}
+          />
         )}
 
         {activeTab === 'model' && (
-          <ModelEvaluationPage activeRecords={activeRecords} />
+          <ModelEvaluationPage
+            activeRecords={activeRecords}
+            datasetId={selectedDatasetId}
+            onNavigateToGenerator={() => setActiveTab('generator')}
+          />
         )}
 
         {/* Global Toast Notification */}

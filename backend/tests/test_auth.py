@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from app.auth.models import UserRepository, get_user_repository
 from app.auth.security import ACCESS_TOKEN_COOKIE_NAME, JWT_ALGORITHM, create_access_token
 from app.main import app
+from app.storage.dataset_manager import DatasetManager, get_dataset_manager
 
 
 class ASGITestClient:
@@ -86,13 +87,15 @@ def temp_repo(tmp_path):
 
 @pytest.fixture
 def client(temp_repo, monkeypatch):
-    """Configures ASGI client with isolated UserRepository and test JWT_SECRET_KEY."""
-    repo, _ = temp_repo
+    """Configures ASGI client with isolated UserRepository, DatasetManager, and test JWT_SECRET_KEY."""
+    repo, db_file = temp_repo
+    ds_mgr = DatasetManager(db_path=str(db_file))
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-super-secret-signing-key-32-bytes-minimum")
     monkeypatch.setenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "60")
     monkeypatch.setenv("APP_ENV", "development")
 
     app.dependency_overrides[get_user_repository] = lambda: repo
+    app.dependency_overrides[get_dataset_manager] = lambda: ds_mgr
     yield ASGITestClient(app)
     app.dependency_overrides.clear()
 
@@ -302,10 +305,23 @@ def test_missing_jwt_secret_key_never_uses_hardcoded_fallback(monkeypatch):
 
 
 def test_existing_routes_remain_functional(client):
-    """Preserves existing ChurnTelSynth health, scenarios, generation, and summary APIs."""
+    """Preserves existing ChurnTelSynth health, scenarios, generation, and summary APIs for authenticated users."""
     health = client.get("/api/health")
     assert health.status_code == 200
     assert health.json()["status"] == "healthy"
+
+    # Unauthenticated protected route returns 401
+    assert client.get("/api/scenarios").status_code == 401
+
+    # Authenticate user
+    client.post(
+        "/api/auth/register",
+        json={"full_name": "Route Tester", "email": "routes@example.com", "password": "RoutePassword1"},
+    )
+    client.post(
+        "/api/auth/login",
+        json={"email": "routes@example.com", "password": "RoutePassword1"},
+    )
 
     scenarios = client.get("/api/scenarios")
     assert scenarios.status_code == 200

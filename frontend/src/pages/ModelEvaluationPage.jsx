@@ -14,12 +14,13 @@ import {
 import { Line, Bar } from 'react-chartjs-2';
 import { trainModel } from '../services/api';
 
-export default function ModelEvaluationPage({ activeRecords }) {
+export default function ModelEvaluationPage({ activeRecords, datasetId = null, onNavigateToGenerator }) {
   const [selectedModel, setSelectedModel] = useState('random_forest');
   const [testSplit, setTestSplit] = useState(0.20);
   const [loading, setLoading] = useState(false);
   const [evaluation, setEvaluation] = useState(null);
   const [error, setError] = useState(null);
+  const [emptyState, setEmptyState] = useState(false);
   
   // History comparison table of evaluated models
   const [comparisonHistory, setComparisonHistory] = useState([]);
@@ -48,11 +49,13 @@ export default function ModelEvaluationPage({ activeRecords }) {
   const handleTrain = async (modelToTrain = selectedModel) => {
     setLoading(true);
     setError(null);
+    setEmptyState(false);
     try {
       const res = await trainModel({
         model_name: modelToTrain,
         test_size: testSplit,
-        random_state: 42
+        random_state: 42,
+        dataset_id: datasetId || undefined,
       });
 
       setEvaluation(res.evaluation);
@@ -63,16 +66,26 @@ export default function ModelEvaluationPage({ activeRecords }) {
         return [res.evaluation, ...filtered];
       });
     } catch (err) {
-      setError(err.message || 'Model training failed.');
+      if (err?.status === 404) {
+        setEmptyState(true);
+        setEvaluation(null);
+      } else {
+        setError(err.message || 'Model training failed.');
+      }
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    // Train default Random Forest on mount
-    handleTrain('random_forest');
-  }, []);
+    setComparisonHistory([]);
+    setEvaluation(null);
+    if (activeRecords > 0 || datasetId) {
+      handleTrain('random_forest');
+    } else {
+      setEmptyState(true);
+    }
+  }, [datasetId, activeRecords]);
 
   // Feature Importance Bar Chart Data
   const fiList = evaluation?.feature_importance || [];
@@ -173,6 +186,25 @@ export default function ModelEvaluationPage({ activeRecords }) {
   };
 
   const cm = evaluation?.confusion_matrix;
+
+  if (emptyState) {
+    return (
+      <div className="glass-card" style={{ textAlign: 'center', padding: '56px 24px', color: '#2F4156' }}>
+        <BrainCircuit size={34} color="#567C8D" style={{ margin: '0 auto 12px auto' }} />
+        <h3 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '8px' }}>
+          No Dataset Available for ML Training
+        </h3>
+        <p style={{ fontSize: '0.9rem', color: '#567C8D', marginBottom: '20px' }}>
+          Generate a synthetic telecom dataset first to train and evaluate Random Forest, Logistic Regression, and Gradient Boosting models.
+        </p>
+        {onNavigateToGenerator && (
+          <button onClick={onNavigateToGenerator} className="btn btn-primary">
+            Go to Generate Dataset
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>

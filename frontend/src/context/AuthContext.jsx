@@ -4,6 +4,7 @@ import {
   loginUser,
   registerUser,
   logoutUser,
+  UNAUTHORIZED_EVENT,
 } from '../services/api';
 
 const AuthContext = createContext(null);
@@ -28,6 +29,16 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     refreshSession();
   }, [refreshSession]);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setUser(null);
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => {
+      window.removeEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    };
+  }, []);
 
   const login = useCallback(async (email, password) => {
     const res = await loginUser({ email, password });

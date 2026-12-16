@@ -2,17 +2,20 @@ import React, { useState } from 'react';
 import { Download, FileSpreadsheet, PlusCircle, CheckCircle, UserCheck, LogOut } from 'lucide-react';
 import { getExportCsvUrl, getExportExcelUrl, downloadDatasetCsv, downloadDatasetExcel } from '../services/api';
 
-export default function Navbar({ activeRecords, currentScenario, onGenerateNew, metadata, user, onLogout }) {
+export default function Navbar({ activeRecords, currentScenario, onGenerateNew, metadata, selectedDatasetId, user, onLogout }) {
   const [loggingOut, setLoggingOut] = useState(false);
+  const hasDataset = Boolean(activeRecords && activeRecords > 0);
 
   const handleDownloadCsv = (e) => {
     e.preventDefault();
-    downloadDatasetCsv(activeRecords || 500);
+    if (!hasDataset) return;
+    downloadDatasetCsv(activeRecords || 500, selectedDatasetId);
   };
 
   const handleDownloadExcel = (e) => {
     e.preventDefault();
-    downloadDatasetExcel(activeRecords || 500);
+    if (!hasDataset) return;
+    downloadDatasetExcel(activeRecords || 500, selectedDatasetId);
   };
 
   const handleLogoutClick = async () => {
@@ -72,24 +75,32 @@ export default function Navbar({ activeRecords, currentScenario, onGenerateNew, 
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
         <a 
-          href={getExportCsvUrl()} 
+          href={getExportCsvUrl(selectedDatasetId)} 
           download={`churn_synthetic_data_${activeRecords || 500}_records.csv`}
           onClick={handleDownloadCsv}
           className="btn btn-secondary"
-          style={{ textDecoration: 'none' }}
-          title="Download synthetic dataset as standard CSV (.csv)"
+          style={{
+            textDecoration: 'none',
+            opacity: hasDataset ? 1 : 0.5,
+            pointerEvents: hasDataset ? 'auto' : 'none',
+          }}
+          title={hasDataset ? 'Download synthetic dataset as standard CSV (.csv)' : 'Generate a dataset first to export'}
         >
           <Download size={16} color="#567C8D" />
           <span>Export CSV</span>
         </a>
 
         <a 
-          href={getExportExcelUrl()} 
+          href={getExportExcelUrl(selectedDatasetId)} 
           download={`churn_synthetic_data_${activeRecords || 500}_records.xlsx`}
           onClick={handleDownloadExcel}
           className="btn btn-secondary"
-          style={{ textDecoration: 'none' }}
-          title="Download synthetic dataset as Excel spreadsheet (.xlsx)"
+          style={{
+            textDecoration: 'none',
+            opacity: hasDataset ? 1 : 0.5,
+            pointerEvents: hasDataset ? 'auto' : 'none',
+          }}
+          title={hasDataset ? 'Download synthetic dataset as Excel spreadsheet (.xlsx)' : 'Generate a dataset first to export'}
         >
           <FileSpreadsheet size={16} color="#2F4156" />
           <span>Export Excel</span>

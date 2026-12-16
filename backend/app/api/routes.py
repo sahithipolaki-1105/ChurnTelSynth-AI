@@ -1,27 +1,31 @@
 """
 ChurnTelSynth AI - API Route Handlers
-Exposes endpoints for generation, visualization statistics, preview, export, and ML evaluation.
+Exposes authenticated, user-isolated endpoints for generation, visualization statistics,
+dataset history, preview, export, and ML evaluation.
 """
 
-from fastapi import APIRouter, HTTPException, Query, Response
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional
 
-from ..generator.telecom_synth import TelecomSynthEngine
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
+
+from ..auth import get_current_user
+from ..generator.gemini_shaper import interpret_chat_prompt, shape_telecom_rules
 from ..generator.scenarios import SCENARIO_CONFIGS
-from ..generator.gemini_shaper import shape_telecom_rules, interpret_chat_prompt
+from ..generator.telecom_synth import TelecomSynthEngine
 from ..ml.model_trainer import ChurnModelService
-from ..storage.dataset_manager import dataset_manager
+from ..storage.dataset_manager import DatasetManager, get_dataset_manager
 
 router = APIRouter(prefix="/api")
 
 synth_engine = TelecomSynthEngine()
 ml_service = ChurnModelService()
 
+
 class ChatGenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=2, max_length=2000, description="Natural language dataset requirements")
     seed: Optional[int] = Field(default=None, description="Optional random seed override")
+
 
 class GenerateRequest(BaseModel):
     n_records: int = Field(default=1000, ge=50, le=50000, description="Number of customer records to generate")
@@ -37,22 +41,25 @@ class GenerateRequest(BaseModel):
     seed: Optional[int] = None
     random_state: Optional[int] = None
 
+
 class TrainModelRequest(BaseModel):
     model_name: str = Field(default="random_forest", description="logistic_regression, random_forest, or gradient_boosting")
     test_size: float = Field(default=0.20, ge=0.10, le=0.40)
     random_state: int = Field(default=42)
+    dataset_id: Optional[int] = Field(default=None, description="Optional dataset ID owned by the authenticated user")
+
 
 @router.get("/health")
 def health_check():
+    """Public health check endpoint."""
     return {
         "status": "healthy",
         "service": "ChurnTelSynth AI",
-        "has_active_dataset": dataset_manager.get_dataset() is not None,
-        "active_records": len(dataset_manager.get_dataset()) if dataset_manager.get_dataset() is not None else 0
     }
 
+
 @router.get("/scenarios")
-def get_scenarios():
+def get_scenarios(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Returns available scenarios with metadata and description."""
     return {
         "scenarios": [
@@ -64,25 +71,28 @@ def get_scenarios():
                 "plan_distribution": cfg["plan_distribution"],
                 "tenure_range": cfg["tenure_range"],
                 "usage_pattern": cfg["usage_pattern"],
-                "contract_distribution": cfg["contract_distribution"]
+                "contract_distribution": cfg["contract_distribution"],
             }
             for key, cfg in SCENARIO_CONFIGS.items()
         ]
     }
 
+
 @router.post("/generate")
-def generate_dataset(req: GenerateRequest):
+def generate_dataset(
+    req: GenerateRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
     """
-    Generates synthetic telecom dataset according to user parameters, scenarios,
-    and optional Gemini rule shaping.
+    Generates synthetic telecom dataset for the authenticated user according to
+    user parameters, scenarios, and optional Gemini rule shaping.
     """
-    # Resolve aliases between frontend and backend
     plan_dist = req.plan_distribution or req.plan_proportions
     contract_dist = req.contract_distribution or req.contract_proportions
     seed_val = req.seed if req.seed is not None else req.random_state
 
-    # Collect explicit user overrides
-    user_overrides = {}
+    user_overrides: Dict[str, Any] = {}
     if req.target_churn_rate is not None:
         user_overrides["target_churn_rate"] = req.target_churn_rate
     if plan_dist is not None:
@@ -94,16 +104,14 @@ def generate_dataset(req: GenerateRequest):
     if contract_dist is not None:
         user_overrides["contract_distribution"] = contract_dist
 
-    # Apply Gemini rule shaping if requested
     scenario_info = SCENARIO_CONFIGS.get(req.scenario, {})
     if req.use_gemini:
         gemini_result = shape_telecom_rules(
             scenario=req.scenario,
             scenario_info=scenario_info,
-            user_overrides=user_overrides
+            user_overrides=user_overrides,
         )
         if gemini_result["success"]:
-            # Use Gemini's validated and bounded rules directly for generation
             final_config = dict(gemini_result["rules"])
             gemini_info = {
                 "gemini_requested": True,
@@ -111,10 +119,9 @@ def generate_dataset(req: GenerateRequest):
                 "gemini_status": "applied",
                 "gemini_message": gemini_result["message"],
                 "gemini_model": gemini_result.get("model", "gemini-3.5-flash-lite"),
-                "gemini_rules": gemini_result["rules"]
+                "gemini_rules": gemini_result["rules"],
             }
         else:
-            # Fall back to preset rules if Gemini is unavailable
             final_config = user_overrides
             gemini_info = {
                 "gemini_requested": True,
@@ -122,10 +129,9 @@ def generate_dataset(req: GenerateRequest):
                 "gemini_status": "fallback",
                 "gemini_message": gemini_result["message"],
                 "gemini_model": gemini_result.get("model", "gemini-3.5-flash-lite"),
-                "gemini_rules": None
+                "gemini_rules": None,
             }
     else:
-        # Standard preset generation
         final_config = user_overrides
         gemini_info = {
             "gemini_requested": False,
@@ -133,46 +139,51 @@ def generate_dataset(req: GenerateRequest):
             "gemini_status": "disabled",
             "gemini_message": "Preset scenario rules applied (Gemini disabled).",
             "gemini_model": None,
-            "gemini_rules": None
+            "gemini_rules": None,
         }
 
     try:
-        # Python generates all customer rows
         df = synth_engine.generate(
             n_records=req.n_records,
             scenario=req.scenario,
             custom_config=final_config,
-            seed=seed_val
+            seed=seed_val,
         )
-        dataset_manager.set_dataset(
-            df,
+        metadata = mgr.save_dataset_for_user(
+            user_id=current_user["id"],
+            df=df,
             scenario=req.scenario,
             config=req.model_dump(),
-            extra_meta=gemini_info
+            extra_meta=gemini_info,
         )
         summary = synth_engine.get_dataset_summary(df)
 
         return {
             "success": True,
             "message": f"Successfully generated {len(df)} synthetic telecom customer records.",
-            "metadata": dataset_manager.get_metadata(),
+            "metadata": metadata,
             "summary": summary,
-            "gemini": gemini_info
+            "gemini": gemini_info,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
 
+
 @router.post("/generate/chat")
-def generate_dataset_from_chat(req: ChatGenerateRequest):
+def generate_dataset_from_chat(
+    req: ChatGenerateRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
     """
     Interprets natural-language requirements using Gemini 3.5 Flash-Lite into
-    structured telecom distributions and parameters, then synthesizes customer rows locally.
+    structured telecom distributions and parameters, then synthesizes customer rows locally
+    under the authenticated user's ownership.
     """
     clean_prompt = req.prompt.strip()
     if not clean_prompt:
         raise HTTPException(status_code=400, detail="Prompt cannot be empty.")
 
-    # 1. Use Gemini to interpret prompt into structured generation rules
     result = interpret_chat_prompt(clean_prompt)
 
     rec_count = result["record_count"]
@@ -187,27 +198,27 @@ def generate_dataset_from_chat(req: ChatGenerateRequest):
         "gemini_message": result.get("message", ""),
         "gemini_model": result.get("model", "gemini-3.5-flash-lite"),
         "gemini_rules": rules,
-        "rationale": result.get("rationale", "")
+        "rationale": result.get("rationale", ""),
     }
 
     try:
-        # 2. Python synthesizes all records locally using the scalable generator
         df = synth_engine.generate(
             n_records=rec_count,
             scenario=scenario,
             custom_config=rules,
-            seed=seed_val
+            seed=seed_val,
         )
 
-        dataset_manager.set_dataset(
-            df,
+        metadata = mgr.save_dataset_for_user(
+            user_id=current_user["id"],
+            df=df,
             scenario=scenario,
             config={
                 "prompt": clean_prompt,
                 "record_count": rec_count,
-                "interpreted_rules": rules
+                "interpreted_rules": rules,
             },
-            extra_meta=gemini_info
+            extra_meta=gemini_info,
         )
 
         summary = synth_engine.get_dataset_summary(df)
@@ -226,29 +237,55 @@ def generate_dataset_from_chat(req: ChatGenerateRequest):
                 "tenure_range": list(rules.get("tenure_range", (1, 72))),
                 "support_call_lambda": rules.get("support_call_lambda"),
                 "payment_delay_prob": rules.get("payment_delay_prob"),
-                "rationale": result.get("rationale", "")
+                "rationale": result.get("rationale", ""),
             },
             "gemini": gemini_info,
-            "metadata": dataset_manager.get_metadata(),
-            "summary": summary
+            "metadata": metadata,
+            "summary": summary,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
 
+
+@router.get("/datasets")
+@router.get("/dataset/history")
+def list_user_datasets(
+    limit: int = 50,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
+    """Returns dataset generation history strictly belonging to the authenticated user."""
+    bounded_limit = max(1, min(200, limit))
+    datasets = mgr.list_user_datasets(user_id=current_user["id"], limit=bounded_limit)
+    return {
+        "datasets": datasets,
+        "total": len(datasets),
+    }
+
+
 @router.get("/dataset/summary")
-def get_dataset_summary():
-    """Returns statistical KPI summary and breakdown for visualization charts."""
-    df = dataset_manager.get_dataset()
-    if df is None:
-        # Generate initial default dataset if none exists yet
-        df = synth_engine.generate(n_records=1000, scenario="mixed_usage")
-        dataset_manager.set_dataset(df, scenario="mixed_usage")
+def get_dataset_summary(
+    dataset_id: Optional[int] = None,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
+    """Returns statistical KPI summary and breakdown for the authenticated user's dataset."""
+    df, metadata = mgr.get_dataset_for_user(
+        user_id=current_user["id"],
+        dataset_id=dataset_id,
+    )
+    if df is None or metadata is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found for your account. Please generate a dataset first.",
+        )
 
     summary = synth_engine.get_dataset_summary(df)
     return {
-        "metadata": dataset_manager.get_metadata(),
-        "summary": summary
+        "metadata": metadata,
+        "summary": summary,
     }
+
 
 @router.get("/dataset/preview")
 def get_dataset_preview(
@@ -259,10 +296,12 @@ def get_dataset_preview(
     plan_filter: Optional[str] = None,
     contract_filter: Optional[str] = None,
     sort_by: Optional[str] = None,
-    sort_asc: bool = True
+    sort_asc: bool = True,
+    dataset_id: Optional[int] = None,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
 ):
-    """Returns paginated and filtered records for the data preview table."""
-    # Handle direct function call cases where Query defaults might be passed
+    """Returns paginated and filtered records for the authenticated user's dataset."""
     if not isinstance(search, str):
         search = None
     if not isinstance(churn_filter, str):
@@ -273,12 +312,10 @@ def get_dataset_preview(
         contract_filter = None
     if not isinstance(sort_by, str):
         sort_by = None
-    df = dataset_manager.get_dataset()
-    if df is None:
-        df = synth_engine.generate(n_records=1000, scenario="mixed_usage")
-        dataset_manager.set_dataset(df, scenario="mixed_usage")
 
-    preview = dataset_manager.get_preview(
+    preview = mgr.get_preview_for_user(
+        user_id=current_user["id"],
+        dataset_id=dataset_id,
         page=page,
         page_size=page_size,
         search=search,
@@ -286,50 +323,76 @@ def get_dataset_preview(
         plan_filter=plan_filter,
         contract_filter=contract_filter,
         sort_by=sort_by,
-        sort_asc=sort_asc
+        sort_asc=sort_asc,
     )
+    if preview is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found for your account. Please generate a dataset first.",
+        )
     return preview
 
+
 @router.get("/dataset/export/csv")
-def export_csv():
-    """Streams the current dataset as a downloadable CSV."""
-    df = dataset_manager.get_dataset()
-    if df is None:
-        raise HTTPException(status_code=404, detail="No dataset available. Please generate one first.")
-    
-    stream = dataset_manager.export_csv()
-    filename = f"churn_synthetic_data_{len(df)}_records.csv"
+def export_csv(
+    dataset_id: Optional[int] = None,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
+    """Streams the authenticated user's dataset as a downloadable CSV."""
+    stream, record_count = mgr.export_csv_for_user(
+        user_id=current_user["id"],
+        dataset_id=dataset_id,
+    )
+    if stream is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found for your account. Please generate one first.",
+        )
+
+    filename = f"churn_synthetic_data_{record_count}_records.csv"
     return Response(
         content=stream.getvalue(),
         media_type="text/csv",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Type": "text/csv; charset=utf-8",
-            "X-Content-Type-Options": "nosniff"
-        }
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
-@router.get("/dataset/export/excel")
-def export_excel():
-    """Streams the current dataset as a downloadable Excel (.xlsx) file."""
-    df = dataset_manager.get_dataset()
-    if df is None:
-        raise HTTPException(status_code=404, detail="No dataset available. Please generate one first.")
 
-    stream = dataset_manager.export_excel()
-    filename = f"churn_synthetic_data_{len(df)}_records.xlsx"
+@router.get("/dataset/export/excel")
+def export_excel(
+    dataset_id: Optional[int] = None,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
+    """Streams the authenticated user's dataset as a downloadable Excel (.xlsx) file."""
+    stream, record_count = mgr.export_excel_for_user(
+        user_id=current_user["id"],
+        dataset_id=dataset_id,
+    )
+    if stream is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found for your account. Please generate one first.",
+        )
+
+    filename = f"churn_synthetic_data_{record_count}_records.xlsx"
     return Response(
         content=stream.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "X-Content-Type-Options": "nosniff"
-        }
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
+
 @router.get("/models/list")
-def list_models():
+def list_models(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Lists supported churn prediction models."""
     return {
         "models": [
@@ -337,47 +400,100 @@ def list_models():
                 "id": "random_forest",
                 "name": "Random Forest Classifier",
                 "description": "Ensemble of balanced decision trees with feature importance calculation and non-linear split handling.",
-                "type": "Ensemble"
+                "type": "Ensemble",
             },
             {
                 "id": "logistic_regression",
                 "name": "Logistic Regression",
                 "description": "Linear probabilistic classifier estimating log-odds of customer churn with balanced weights.",
-                "type": "Linear Model"
+                "type": "Linear Model",
             },
             {
                 "id": "gradient_boosting",
                 "name": "Gradient Boosting (GBM)",
                 "description": "Sequential boosting model optimizing pseudo-residuals for high predictive accuracy.",
-                "type": "Boosting"
-            }
+                "type": "Boosting",
+            },
         ]
     }
 
+
 @router.post("/models/train")
-def train_model(req: TrainModelRequest):
+def train_model(
+    req: TrainModelRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
     """
-    Trains a selected machine learning model on the generated dataset and returns
+    Trains a selected machine learning model on the authenticated user's dataset and returns
     accuracy, precision, recall, F1-score, confusion matrix, and feature importances.
     """
-    df = dataset_manager.get_dataset()
-    if df is None:
-        # Generate default dataset if not generated yet
-        df = synth_engine.generate(n_records=1000, scenario="mixed_usage")
-        dataset_manager.set_dataset(df, scenario="mixed_usage")
+    df, metadata = mgr.get_dataset_for_user(
+        user_id=current_user["id"],
+        dataset_id=req.dataset_id,
+    )
+    if df is None or metadata is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found for your account. Please generate a dataset first.",
+        )
 
     try:
         evaluation = ml_service.train_and_evaluate(
             df=df,
             model_name=req.model_name,
             test_size=req.test_size,
-            random_state=req.random_state
+            random_state=req.random_state,
         )
         if "error" in evaluation:
             raise HTTPException(status_code=400, detail=evaluation["error"])
+
+        eval_id = mgr.save_model_evaluation_for_user(
+            user_id=current_user["id"],
+            dataset_id=metadata["dataset_id"],
+            model_name=req.model_name,
+            test_size=req.test_size,
+            evaluation=evaluation,
+        )
+        evaluation["evaluation_id"] = eval_id
+        evaluation["dataset_id"] = metadata["dataset_id"]
+
         return {
             "success": True,
-            "evaluation": evaluation
+            "evaluation": evaluation,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Model training failed: {str(e)}")
+
+
+@router.get("/models/history")
+def get_model_history(
+    dataset_id: Optional[int] = None,
+    limit: int = 20,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    mgr: DatasetManager = Depends(get_dataset_manager),
+):
+    """Returns ML model evaluation history strictly belonging to the authenticated user."""
+    if dataset_id is not None:
+        _, meta = mgr.get_dataset_for_user(
+            user_id=current_user["id"],
+            dataset_id=dataset_id,
+        )
+        if meta is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset not found for your account.",
+            )
+
+    bounded_limit = max(1, min(100, limit))
+    evaluations = mgr.list_model_evaluations_for_user(
+        user_id=current_user["id"],
+        dataset_id=dataset_id,
+        limit=bounded_limit,
+    )
+    return {
+        "evaluations": evaluations,
+        "total": len(evaluations),
+    }

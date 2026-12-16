@@ -14,9 +14,16 @@ import {
 } from 'lucide-react';
 import { fetchDatasetPreview, getExportCsvUrl, getExportExcelUrl, downloadDatasetCsv, downloadDatasetExcel } from '../services/api';
 
-export default function PreviewPage({ activeRecords }) {
+export default function PreviewPage({
+  activeRecords,
+  datasetId = null,
+  datasetHistory = [],
+  onSelectDataset,
+  onNavigateToGenerator,
+}) {
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [emptyState, setEmptyState] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [totalPages, setTotalPages] = useState(1);
@@ -35,8 +42,10 @@ export default function PreviewPage({ activeRecords }) {
 
   const loadData = async () => {
     setLoading(true);
+    setEmptyState(false);
     try {
       const data = await fetchDatasetPreview({
+        datasetId,
         page,
         pageSize,
         search,
@@ -50,7 +59,13 @@ export default function PreviewPage({ activeRecords }) {
       setTotalRecords(data.total_records || 0);
       setTotalPages(data.total_pages || 1);
     } catch (err) {
-      console.error('Error fetching preview data:', err);
+      if (err?.status === 404) {
+        setEmptyState(true);
+        setRecords([]);
+        setTotalRecords(0);
+      } else {
+        console.error('Error fetching preview data:', err);
+      }
     } finally {
       setLoading(false);
     }
@@ -58,7 +73,7 @@ export default function PreviewPage({ activeRecords }) {
 
   useEffect(() => {
     loadData();
-  }, [page, pageSize, churnFilter, planFilter, contractFilter, sortBy, sortAsc]);
+  }, [datasetId, page, pageSize, churnFilter, planFilter, contractFilter, sortBy, sortAsc]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
@@ -95,22 +110,42 @@ export default function PreviewPage({ activeRecords }) {
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '10px' }}>
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+          {datasetHistory.length > 0 && onSelectDataset && (
+            <select
+              value={datasetId || ''}
+              onChange={(e) => {
+                setPage(1);
+                onSelectDataset(Number(e.target.value));
+              }}
+              className="form-control"
+              style={{ width: 'auto', minWidth: '210px', padding: '8px 12px', fontSize: '0.82rem' }}
+              title="Switch between your generated datasets"
+            >
+              {datasetHistory.map((item) => (
+                <option key={item.dataset_id} value={item.dataset_id}>
+                  #{item.dataset_id} • {item.scenario.replace('_', ' ')} ({item.record_count} rows)
+                </option>
+              ))}
+            </select>
+          )}
           <a 
-            href={getExportCsvUrl()} 
+            href={getExportCsvUrl(datasetId)} 
             download={`churn_synthetic_data_${activeRecords || totalRecords || 500}_records.csv`} 
-            onClick={(e) => { e.preventDefault(); downloadDatasetCsv(activeRecords || totalRecords || 500); }}
+            onClick={(e) => { e.preventDefault(); if (!emptyState) downloadDatasetCsv(activeRecords || totalRecords || 500, datasetId); }}
             className="btn btn-secondary"
+            style={{ opacity: emptyState ? 0.5 : 1, pointerEvents: emptyState ? 'none' : 'auto' }}
             title="Download synthetic dataset as standard CSV (.csv)"
           >
             <Download size={16} color="#567C8D" />
             <span>Export CSV</span>
           </a>
           <a 
-            href={getExportExcelUrl()} 
+            href={getExportExcelUrl(datasetId)} 
             download={`churn_synthetic_data_${activeRecords || totalRecords || 500}_records.xlsx`} 
-            onClick={(e) => { e.preventDefault(); downloadDatasetExcel(activeRecords || totalRecords || 500); }}
+            onClick={(e) => { e.preventDefault(); if (!emptyState) downloadDatasetExcel(activeRecords || totalRecords || 500, datasetId); }}
             className="btn btn-primary"
+            style={{ opacity: emptyState ? 0.5 : 1, pointerEvents: emptyState ? 'none' : 'auto' }}
             title="Download synthetic dataset as Excel spreadsheet (.xlsx)"
           >
             <FileSpreadsheet size={16} color="#FFFFFF" />
@@ -118,6 +153,23 @@ export default function PreviewPage({ activeRecords }) {
           </a>
         </div>
       </div>
+
+      {emptyState ? (
+        <div className="glass-card" style={{ textAlign: 'center', padding: '48px 24px', color: '#2F4156' }}>
+          <h3 style={{ fontSize: '1.15rem', fontWeight: 700, marginBottom: '8px' }}>
+            No Synthetic Dataset Yet
+          </h3>
+          <p style={{ fontSize: '0.9rem', color: '#567C8D', marginBottom: '20px' }}>
+            Your account does not have any generated datasets yet. Generate one to preview records and export CSV/Excel files.
+          </p>
+          {onNavigateToGenerator && (
+            <button onClick={onNavigateToGenerator} className="btn btn-primary">
+              Go to Generate Dataset
+            </button>
+          )}
+        </div>
+      ) : (
+        <>
 
       {/* Filter and Search Bar */}
       <div className="glass-card" style={{ padding: '18px 24px' }}>
@@ -514,6 +566,8 @@ export default function PreviewPage({ activeRecords }) {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

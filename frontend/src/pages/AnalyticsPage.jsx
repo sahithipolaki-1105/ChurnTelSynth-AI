@@ -44,17 +44,24 @@ ChartJS.register(
   Filler
 );
 
-export default function AnalyticsPage() {
+export default function AnalyticsPage({ datasetId = null, onNavigateToGenerator }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [emptyState, setEmptyState] = useState(false);
 
   const loadSummary = async () => {
     setLoading(true);
+    setEmptyState(false);
     try {
-      const res = await fetchDatasetSummary();
+      const res = await fetchDatasetSummary(datasetId);
       setData(res.summary);
     } catch (err) {
-      console.error('Error loading analytics:', err);
+      if (err?.status === 404) {
+        setEmptyState(true);
+        setData(null);
+      } else {
+        console.error('Error loading analytics:', err);
+      }
     } finally {
       setLoading(false);
     }
@@ -62,7 +69,26 @@ export default function AnalyticsPage() {
 
   useEffect(() => {
     loadSummary();
-  }, []);
+  }, [datasetId]);
+
+  if (emptyState) {
+    return (
+      <div className="glass-card" style={{ textAlign: 'center', padding: '56px 24px', color: '#2F4156' }}>
+        <BarChart3 size={34} color="#567C8D" style={{ margin: '0 auto 12px auto' }} />
+        <h3 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '8px' }}>
+          No Analytics Available Yet
+        </h3>
+        <p style={{ fontSize: '0.9rem', color: '#567C8D', marginBottom: '20px' }}>
+          Generate your own synthetic telecom dataset to explore churn distributions, tenure curves, and revenue insights.
+        </p>
+        {onNavigateToGenerator && (
+          <button onClick={onNavigateToGenerator} className="btn btn-primary">
+            Go to Generate Dataset
+          </button>
+        )}
+      </div>
+    );
+  }
 
   if (loading || !data) {
     return (
