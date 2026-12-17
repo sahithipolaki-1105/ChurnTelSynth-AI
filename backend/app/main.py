@@ -10,11 +10,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from .api.routes import router
 from .auth import auth_router, init_users_table
+from .storage.dataset_manager import init_dataset_manager
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_users_table()
+    init_dataset_manager()
     yield
 
 

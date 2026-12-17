@@ -1,28 +1,30 @@
 """
 ChurnTelSynth AI - Multi-User Dataset Storage and Export Manager
-Handles per-user dataset persistence, safe SQLite migrations, ownership-scoped queries,
-pagination, ML evaluation history, and CSV/Excel exports without shared global dataset state.
+Handles per-user dataset persistence across SQLite (local/tests) and PostgreSQL (Vercel/Neon),
+safe migrations, ownership-scoped queries, pagination, ML evaluation history,
+and CSV/Excel exports without shared global dataset state or import-time DB connections.
 """
 
+from datetime import datetime, timezone
 import io
 import json
 import sqlite3
 import threading
-import zlib
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+import zlib
 
 import pandas as pd
 
 from .db_config import (
+    DIALECT_POSTGRESQL,
+    DIALECT_SQLITE,
+    adapt_sql_placeholders,
     create_sqlite_connection,
+    database_connection,
     enable_wal_mode,
-    get_database_path,
+    resolve_database_dialect,
     resolve_database_path,
 )
-
-# Default path resolves DATABASE_PATH or falls back to backend/churn_synth.db
-DB_PATH = get_database_path()
 
 _TELECOM_DTYPES = {
     "Customer_ID": "string",
@@ -46,24 +48,42 @@ _TELECOM_DTYPES = {
 
 
 class DatasetManager:
-    """Thread-safe, SQLite-backed, user-isolated dataset and evaluation store."""
+    """Thread-safe, user-isolated dataset and evaluation store supporting SQLite and PostgreSQL."""
 
-    def __init__(self, db_path: Optional[str] = None):
-        self.db_path = resolve_database_path(db_path)
+    def __init__(self, db_path: Optional[str] = None, auto_init: bool = True):
+        self._db_path_override = db_path
         self._lock = threading.RLock()
+        self._initialized = False
         self._conn: Optional[sqlite3.Connection] = None
-        if self.db_path == ":memory:":
+        self.db_path: Optional[str] = None
+
+        if auto_init:
+            self._init_db()
+
+    def _configure_sqlite_target(self) -> str:
+        """Resolves SQLite path and initializes shared :memory: connection if needed."""
+        if self.db_path is None:
+            self.db_path = resolve_database_path(self._db_path_override)
+        if self.db_path == ":memory:" and self._conn is None:
             self._conn = create_sqlite_connection(":memory:")
-        self._init_db()
+        return self.db_path
 
     def _get_connection(self) -> sqlite3.Connection:
+        """Returns a SQLite connection (used by SQLite tests inspecting connection PRAGMAs)."""
+        resolved = self._configure_sqlite_target()
         if self._conn is not None:
             return self._conn
-        return create_sqlite_connection(self.db_path)
+        return create_sqlite_connection(resolved)
 
     def _close_connection(self, conn: sqlite3.Connection) -> None:
         if self._conn is None:
             conn.close()
+
+    def _ensure_initialized(self) -> None:
+        """Lazily and thread-safely initializes storage tables before the first operation."""
+        if self._initialized:
+            return
+        self._init_db()
 
     def _init_db(self) -> None:
         """
@@ -71,12 +91,77 @@ class DatasetManager:
         without deleting or overwriting existing records.
         """
         with self._lock:
-            conn = self._get_connection()
-            try:
-                if self._conn is None:
-                    enable_wal_mode(conn, self.db_path)
+            if self._initialized:
+                return
 
-                with conn:
+            dialect = resolve_database_dialect(self._db_path_override)
+            effective_db_path = self._configure_sqlite_target() if dialect == DIALECT_SQLITE else None
+
+            with database_connection(
+                db_path=self._db_path_override,
+                shared_memory_conn=self._conn,
+            ) as (conn, active_dialect):
+                if active_dialect == DIALECT_SQLITE and self._conn is None and effective_db_path:
+                    enable_wal_mode(conn, effective_db_path)
+
+                if active_dialect == DIALECT_POSTGRESQL:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS dataset_history (
+                            id SERIAL PRIMARY KEY,
+                            scenario TEXT,
+                            record_count INTEGER,
+                            churn_rate DOUBLE PRECISION,
+                            created_at TIMESTAMPTZ,
+                            user_id INTEGER,
+                            dataset_id INTEGER
+                        )
+                        """
+                    )
+                    conn.execute("ALTER TABLE dataset_history ADD COLUMN IF NOT EXISTS user_id INTEGER")
+                    conn.execute("ALTER TABLE dataset_history ADD COLUMN IF NOT EXISTS dataset_id INTEGER")
+
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS datasets (
+                            id SERIAL PRIMARY KEY,
+                            user_id INTEGER NOT NULL,
+                            scenario TEXT NOT NULL,
+                            record_count INTEGER NOT NULL,
+                            churn_rate DOUBLE PRECISION NOT NULL,
+                            metadata_json TEXT NOT NULL,
+                            data_blob BYTEA NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_datasets_user_created
+                        ON datasets (user_id, created_at DESC, id DESC)
+                        """
+                    )
+
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS model_evaluations (
+                            id SERIAL PRIMARY KEY,
+                            user_id INTEGER NOT NULL,
+                            dataset_id INTEGER NOT NULL,
+                            model_name TEXT NOT NULL,
+                            test_size DOUBLE PRECISION NOT NULL,
+                            evaluation_json TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_model_evals_user_created
+                        ON model_evaluations (user_id, created_at DESC, id DESC)
+                        """
+                    )
+                else:
                     # 1. Ensure legacy history table exists
                     conn.execute(
                         """
@@ -90,7 +175,7 @@ class DatasetManager:
                         """
                     )
 
-                    # Safe migration: add user_id and dataset_id columns if missing
+                    # Safe SQLite migration: add user_id and dataset_id columns if missing
                     cols = {
                         row[1]
                         for row in conn.execute("PRAGMA table_info(dataset_history)").fetchall()
@@ -142,8 +227,14 @@ class DatasetManager:
                         ON model_evaluations (user_id, created_at DESC, id DESC)
                         """
                     )
-            finally:
-                self._close_connection(conn)
+
+            self._initialized = True
+
+    @staticmethod
+    def _format_created_at(value: Any) -> str:
+        if isinstance(value, datetime):
+            return value.isoformat()
+        return str(value)
 
     @staticmethod
     def _serialize_dataframe(df: pd.DataFrame) -> bytes:
@@ -151,8 +242,8 @@ class DatasetManager:
         return zlib.compress(csv_bytes, level=6)
 
     @staticmethod
-    def _deserialize_dataframe(blob: bytes) -> pd.DataFrame:
-        raw_csv = zlib.decompress(blob)
+    def _deserialize_dataframe(blob: Any) -> pd.DataFrame:
+        raw_csv = zlib.decompress(bytes(blob))
         df = pd.read_csv(
             io.BytesIO(raw_csv),
             dtype=_TELECOM_DTYPES,
@@ -190,55 +281,68 @@ class DatasetManager:
         churn_count = int((df["Churn"] == "Yes").sum()) if total > 0 else 0
         churn_rate = round((churn_count / total * 100) if total > 0 else 0.0, 2)
         scenario_str = self._normalize_scenario(scenario)
-        created_at = datetime.now(timezone.utc).isoformat()
+        created_at_dt = datetime.now(timezone.utc)
+        created_at_iso = created_at_dt.isoformat()
 
         meta: Dict[str, Any] = {
             "user_id": user_id,
             "scenario": scenario_str,
             "record_count": total,
             "churn_rate": churn_rate,
-            "created_at": created_at,
+            "created_at": created_at_iso,
             "config": config or {},
         }
         if extra_meta:
             meta.update(extra_meta)
 
-        blob = self._serialize_dataframe(df)
+        blob = bytes(self._serialize_dataframe(df))
 
         with self._lock:
-            conn = self._get_connection()
-            try:
-                with conn:
-                    cur = conn.cursor()
-                    cur.execute(
-                        """
-                        INSERT INTO datasets (
-                            user_id, scenario, record_count, churn_rate, metadata_json, data_blob, created_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (user_id, scenario_str, total, churn_rate, json.dumps(meta), sqlite3.Binary(blob), created_at),
+            self._ensure_initialized()
+            with database_connection(
+                db_path=self._db_path_override,
+                shared_memory_conn=self._conn,
+            ) as (conn, dialect):
+                created_at_param = created_at_dt if dialect == DIALECT_POSTGRESQL else created_at_iso
+
+                insert_dataset_sql = (
+                    "INSERT INTO datasets ("
+                    "user_id, scenario, record_count, churn_rate, metadata_json, data_blob, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?)"
+                )
+                if dialect == DIALECT_POSTGRESQL:
+                    sql = adapt_sql_placeholders(insert_dataset_sql + " RETURNING id", dialect)
+                    cur = conn.execute(
+                        sql,
+                        (user_id, scenario_str, total, churn_rate, json.dumps(meta), blob, created_at_param),
+                    )
+                    dataset_id = int(cur.fetchone()["id"])
+                else:
+                    cur = conn.execute(
+                        insert_dataset_sql,
+                        (user_id, scenario_str, total, churn_rate, json.dumps(meta), blob, created_at_param),
                     )
                     dataset_id = int(cur.lastrowid)
-                    meta["dataset_id"] = dataset_id
 
-                    # Update metadata_json with assigned dataset_id
-                    cur.execute(
-                        "UPDATE datasets SET metadata_json = ? WHERE id = ? AND user_id = ?",
-                        (json.dumps(meta), dataset_id, user_id),
-                    )
+                meta["dataset_id"] = dataset_id
 
-                    # Log into dataset_history with ownership
-                    cur.execute(
-                        """
-                        INSERT INTO dataset_history (scenario, record_count, churn_rate, created_at, user_id, dataset_id)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (scenario_str, total, churn_rate, created_at, user_id, dataset_id),
-                    )
-                return meta
-            finally:
-                self._close_connection(conn)
+                update_sql = adapt_sql_placeholders(
+                    "UPDATE datasets SET metadata_json = ? WHERE id = ? AND user_id = ?",
+                    dialect,
+                )
+                conn.execute(update_sql, (json.dumps(meta), dataset_id, user_id))
+
+                history_sql = adapt_sql_placeholders(
+                    "INSERT INTO dataset_history (scenario, record_count, churn_rate, created_at, user_id, dataset_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    dialect,
+                )
+                conn.execute(
+                    history_sql,
+                    (scenario_str, total, churn_rate, created_at_param, user_id, dataset_id),
+                )
+
+            return meta
 
     # ------------------------------------------------------------------
     # Multi-User Scoped Public API (Strictly requires authenticated user_id)
@@ -264,18 +368,17 @@ class DatasetManager:
     def list_user_datasets(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
         uid = self._validate_real_user_id(user_id)
         with self._lock:
-            conn = self._get_connection()
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT id, scenario, record_count, churn_rate, metadata_json, created_at
-                    FROM datasets
-                    WHERE user_id = ?
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (uid, limit),
-                ).fetchall()
+            self._ensure_initialized()
+            with database_connection(
+                db_path=self._db_path_override,
+                shared_memory_conn=self._conn,
+            ) as (conn, dialect):
+                sql = adapt_sql_placeholders(
+                    "SELECT id, scenario, record_count, churn_rate, metadata_json, created_at "
+                    "FROM datasets WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                    dialect,
+                )
+                rows = conn.execute(sql, (uid, limit)).fetchall()
 
                 items: List[Dict[str, Any]] = []
                 for row in rows:
@@ -286,14 +389,12 @@ class DatasetManager:
                             "scenario": row["scenario"],
                             "record_count": row["record_count"],
                             "churn_rate": row["churn_rate"],
-                            "created_at": str(row["created_at"]),
+                            "created_at": self._format_created_at(row["created_at"]),
                             "gemini_status": meta.get("gemini_status"),
                             "gemini_used": meta.get("gemini_used", False),
                         }
                     )
                 return items
-            finally:
-                self._close_connection(conn)
 
     def get_dataset_for_user(
         self,
@@ -309,28 +410,23 @@ class DatasetManager:
         dataset_id: Optional[int] = None,
     ) -> Tuple[Optional[pd.DataFrame], Optional[Dict[str, Any]]]:
         with self._lock:
-            conn = self._get_connection()
-            try:
+            self._ensure_initialized()
+            with database_connection(
+                db_path=self._db_path_override,
+                shared_memory_conn=self._conn,
+            ) as (conn, dialect):
                 if dataset_id is not None:
-                    row = conn.execute(
-                        """
-                        SELECT id, metadata_json, data_blob
-                        FROM datasets
-                        WHERE id = ? AND user_id = ?
-                        """,
-                        (dataset_id, user_id),
-                    ).fetchone()
+                    sql = adapt_sql_placeholders(
+                        "SELECT id, metadata_json, data_blob FROM datasets WHERE id = ? AND user_id = ?",
+                        dialect,
+                    )
+                    row = conn.execute(sql, (dataset_id, user_id)).fetchone()
                 else:
-                    row = conn.execute(
-                        """
-                        SELECT id, metadata_json, data_blob
-                        FROM datasets
-                        WHERE user_id = ?
-                        ORDER BY id DESC
-                        LIMIT 1
-                        """,
-                        (user_id,),
-                    ).fetchone()
+                    sql = adapt_sql_placeholders(
+                        "SELECT id, metadata_json, data_blob FROM datasets WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                        dialect,
+                    )
+                    row = conn.execute(sql, (user_id,)).fetchone()
 
                 if row is None:
                     return None, None
@@ -339,8 +435,6 @@ class DatasetManager:
                 meta["dataset_id"] = row["id"]
                 df = self._deserialize_dataframe(row["data_blob"])
                 return df, meta
-            finally:
-                self._close_connection(conn)
 
     def get_preview_for_user(
         self,
@@ -472,24 +566,42 @@ class DatasetManager:
         evaluation: Dict[str, Any],
     ) -> int:
         uid = self._validate_real_user_id(user_id)
-        created_at = datetime.now(timezone.utc).isoformat()
+        created_at_dt = datetime.now(timezone.utc)
+        created_at_iso = created_at_dt.isoformat()
+
         with self._lock:
-            conn = self._get_connection()
-            try:
-                with conn:
-                    cur = conn.cursor()
-                    cur.execute(
-                        """
-                        INSERT INTO model_evaluations (
-                            user_id, dataset_id, model_name, test_size, evaluation_json, created_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (uid, dataset_id, model_name, float(test_size), json.dumps(evaluation), created_at),
+            self._ensure_initialized()
+            with database_connection(
+                db_path=self._db_path_override,
+                shared_memory_conn=self._conn,
+            ) as (conn, dialect):
+                owner_sql = adapt_sql_placeholders(
+                    "SELECT id FROM datasets WHERE id = ? AND user_id = ?",
+                    dialect,
+                )
+                owner_row = conn.execute(owner_sql, (dataset_id, uid)).fetchone()
+                if owner_row is None:
+                    raise ValueError("Dataset not found or does not belong to user.")
+
+                created_at_param = created_at_dt if dialect == DIALECT_POSTGRESQL else created_at_iso
+                base_sql = (
+                    "INSERT INTO model_evaluations ("
+                    "user_id, dataset_id, model_name, test_size, evaluation_json, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?)"
+                )
+                if dialect == DIALECT_POSTGRESQL:
+                    sql = adapt_sql_placeholders(base_sql + " RETURNING id", dialect)
+                    cur = conn.execute(
+                        sql,
+                        (uid, dataset_id, model_name, float(test_size), json.dumps(evaluation), created_at_param),
                     )
-                    return int(cur.lastrowid)
-            finally:
-                self._close_connection(conn)
+                    return int(cur.fetchone()["id"])
+
+                cur = conn.execute(
+                    base_sql,
+                    (uid, dataset_id, model_name, float(test_size), json.dumps(evaluation), created_at_param),
+                )
+                return int(cur.lastrowid)
 
     def list_model_evaluations_for_user(
         self,
@@ -499,41 +611,34 @@ class DatasetManager:
     ) -> List[Dict[str, Any]]:
         uid = self._validate_real_user_id(user_id)
         with self._lock:
-            conn = self._get_connection()
-            try:
+            self._ensure_initialized()
+            with database_connection(
+                db_path=self._db_path_override,
+                shared_memory_conn=self._conn,
+            ) as (conn, dialect):
                 if dataset_id is not None:
-                    rows = conn.execute(
-                        """
-                        SELECT id, dataset_id, model_name, test_size, evaluation_json, created_at
-                        FROM model_evaluations
-                        WHERE user_id = ? AND dataset_id = ?
-                        ORDER BY id DESC
-                        LIMIT ?
-                        """,
-                        (uid, dataset_id, limit),
-                    ).fetchall()
+                    sql = adapt_sql_placeholders(
+                        "SELECT id, dataset_id, model_name, test_size, evaluation_json, created_at "
+                        "FROM model_evaluations WHERE user_id = ? AND dataset_id = ? ORDER BY id DESC LIMIT ?",
+                        dialect,
+                    )
+                    rows = conn.execute(sql, (uid, dataset_id, limit)).fetchall()
                 else:
-                    rows = conn.execute(
-                        """
-                        SELECT id, dataset_id, model_name, test_size, evaluation_json, created_at
-                        FROM model_evaluations
-                        WHERE user_id = ?
-                        ORDER BY id DESC
-                        LIMIT ?
-                        """,
-                        (uid, limit),
-                    ).fetchall()
+                    sql = adapt_sql_placeholders(
+                        "SELECT id, dataset_id, model_name, test_size, evaluation_json, created_at "
+                        "FROM model_evaluations WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                        dialect,
+                    )
+                    rows = conn.execute(sql, (uid, limit)).fetchall()
 
                 results: List[Dict[str, Any]] = []
                 for row in rows:
                     eval_data = json.loads(row["evaluation_json"])
                     eval_data["evaluation_id"] = row["id"]
                     eval_data["dataset_id"] = row["dataset_id"]
-                    eval_data["created_at"] = str(row["created_at"])
+                    eval_data["created_at"] = self._format_created_at(row["created_at"])
                     results.append(eval_data)
                 return results
-            finally:
-                self._close_connection(conn)
 
     # ------------------------------------------------------------------
     # Standalone Unit-Test Compatibility Helpers (uses isolated user_id=0)
@@ -607,8 +712,13 @@ class DatasetManager:
         return buffer
 
 
-# Global singleton storage service (contains zero mutable dataset state)
-dataset_manager = DatasetManager()
+# Global singleton storage service (lazy initialization: no DB connection at import time)
+dataset_manager = DatasetManager(auto_init=False)
+
+
+def init_dataset_manager() -> None:
+    """Initialize dataset storage during application startup."""
+    dataset_manager._init_db()
 
 
 def get_dataset_manager() -> DatasetManager:

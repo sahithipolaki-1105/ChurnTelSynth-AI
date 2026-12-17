@@ -8,6 +8,12 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import psycopg
+import psycopg.errors
+from psycopg.rows import dict_row
+import pytest
 
 # Ensure backend directory is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -17,8 +23,18 @@ from app.generator.telecom_synth import TelecomSynthEngine
 from app.storage.dataset_manager import DatasetManager
 from app.storage.db_config import (
     DEFAULT_SQLITE_PATH,
+    DIALECT_POSTGRESQL,
+    DIALECT_SQLITE,
+    DuplicateRecordError,
+    POSTGRES_CONNECT_TIMEOUT_SECONDS,
     SQLITE_TIMEOUT_SECONDS,
+    adapt_sql_placeholders,
+    create_postgres_connection,
+    create_sqlite_connection,
+    database_connection,
     get_database_path,
+    map_integrity_error,
+    resolve_database_dialect,
 )
 
 
@@ -41,6 +57,7 @@ def test_database_path_env_creates_parent_dir_and_unifies_auth_and_datasets(tmp_
     custom_db = tmp_path / "persistent" / "var" / "data" / "churn_synth.db"
     assert not custom_db.parent.exists()
 
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("DATABASE_PATH", str(custom_db))
 
     user_repo = UserRepository()
@@ -170,3 +187,281 @@ def test_in_memory_databases_operate_independently_and_persist_across_operations
     loaded_df, loaded_meta = ds_mgr.get_dataset_for_user(user_id=u1["id"], dataset_id=m1["dataset_id"])
     assert len(loaded_df) == 50
     assert loaded_meta["dataset_id"] == m1["dataset_id"]
+
+
+def test_explicit_db_path_takes_precedence_over_database_url(tmp_path, monkeypatch):
+    """Explicit db_path must select SQLite even when DATABASE_URL is configured."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-demo.aws.neon.tech/neondb?sslmode=require")
+
+    assert resolve_database_dialect() == DIALECT_POSTGRESQL
+    assert resolve_database_dialect(db_path=":memory:") == DIALECT_SQLITE
+    assert resolve_database_dialect(db_path=str(tmp_path / "override.db")) == DIALECT_SQLITE
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert resolve_database_dialect() == DIALECT_SQLITE
+
+
+def test_postgres_connection_configuration_with_mock(monkeypatch):
+    """Verify psycopg.connect receives dict_row, prepare_threshold=None, connect_timeout=15, and SSL URL."""
+    sample_url = "postgresql://user:pass@ep-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
+    monkeypatch.setenv("DATABASE_URL", sample_url)
+
+    mock_conn = MagicMock()
+    with patch("psycopg.connect", return_value=mock_conn) as mock_connect:
+        conn = create_postgres_connection()
+        assert conn is mock_conn
+        mock_connect.assert_called_once_with(
+            sample_url,
+            row_factory=dict_row,
+            prepare_threshold=None,
+            connect_timeout=POSTGRES_CONNECT_TIMEOUT_SECONDS,
+        )
+        assert POSTGRES_CONNECT_TIMEOUT_SECONDS == 15
+
+
+def test_postgres_connection_validation_errors(monkeypatch):
+    """Missing or non-PostgreSQL DATABASE_URL values must fail clearly."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        create_postgres_connection()
+
+    with pytest.raises(ValueError, match="postgresql://"):
+        create_postgres_connection("sqlite:///local.db")
+
+
+def test_database_connection_lifecycle_closes_on_success_and_exception(monkeypatch):
+    """database_connection must commit/close on success and rollback/close on exceptions."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-pooler.aws.neon.tech/neondb?sslmode=require")
+
+    mock_conn = MagicMock()
+    with patch("psycopg.connect", return_value=mock_conn):
+        with database_connection() as (conn, dialect):
+            assert conn is mock_conn
+            assert dialect == DIALECT_POSTGRESQL
+
+    mock_conn.commit.assert_called_once()
+    mock_conn.rollback.assert_not_called()
+    mock_conn.close.assert_called_once()
+
+    mock_conn_err = MagicMock()
+    with patch("psycopg.connect", return_value=mock_conn_err):
+        with pytest.raises(RuntimeError, match="boom"):
+            with database_connection() as (conn, dialect):
+                assert dialect == DIALECT_POSTGRESQL
+                raise RuntimeError("boom")
+
+    mock_conn_err.commit.assert_not_called()
+    mock_conn_err.rollback.assert_called_once()
+    mock_conn_err.close.assert_called_once()
+
+
+def test_adapt_sql_placeholders_preserves_literals_and_comments():
+    """
+    Placeholder adaptation must convert ? to %s only for SQL parameter markers,
+    preserving ? inside string literals, quoted identifiers, and SQL comments.
+    """
+    sql = (
+        "-- Why is this ? in a line comment\n"
+        "SELECT \"col?name\", 'what''s up?' FROM users /* block ? comment */ "
+        "WHERE email = ? AND note = 'is it ok?' AND id = ?"
+    )
+
+    assert adapt_sql_placeholders(sql, DIALECT_SQLITE) == sql
+
+    pg_sql = adapt_sql_placeholders(sql, DIALECT_POSTGRESQL)
+    expected_pg = (
+        "-- Why is this ? in a line comment\n"
+        "SELECT \"col?name\", 'what''s up?' FROM users /* block ? comment */ "
+        "WHERE email = %s AND note = 'is it ok?' AND id = %s"
+    )
+    assert pg_sql == expected_pg
+
+
+def test_map_integrity_error_maps_sqlite_and_psycopg_to_duplicate_record_error():
+    """DuplicateRecordError must map unique violations while preserving non-unique integrity errors."""
+    mapped_sqlite = map_integrity_error(sqlite3.IntegrityError("UNIQUE constraint failed: users.email"))
+    assert isinstance(mapped_sqlite, DuplicateRecordError)
+
+    mapped_pg = map_integrity_error(psycopg.errors.UniqueViolation("duplicate key value violates unique constraint"))
+    assert isinstance(mapped_pg, DuplicateRecordError)
+
+    unrelated = ValueError("other error")
+    assert map_integrity_error(unrelated) is unrelated
+
+
+def test_postgres_error_classification_preserves_non_unique_violations():
+    """
+    PostgreSQL UniqueViolation maps to DuplicateRecordError, while NotNullViolation,
+    ForeignKeyViolation, and CheckViolation remain unchanged.
+    """
+    unique_err = psycopg.errors.UniqueViolation("duplicate key")
+    assert isinstance(map_integrity_error(unique_err), DuplicateRecordError)
+
+    for non_unique_err in (
+        psycopg.errors.NotNullViolation("null value in column violates not-null constraint"),
+        psycopg.errors.ForeignKeyViolation("insert or update violates foreign key constraint"),
+        psycopg.errors.CheckViolation("new row violates check constraint"),
+    ):
+        mapped = map_integrity_error(non_unique_err)
+        assert mapped is non_unique_err
+        assert not isinstance(mapped, DuplicateRecordError)
+
+
+def test_sqlite_error_classification_with_real_constraints():
+    """
+    Real SQLite UNIQUE and PRIMARY KEY violations map to DuplicateRecordError,
+    while NOT NULL, FOREIGN KEY, and CHECK violations remain sqlite3.IntegrityError.
+    """
+    conn = create_sqlite_connection(":memory:")
+    try:
+        conn.execute("CREATE TABLE parents (id INTEGER PRIMARY KEY)")
+        conn.execute(
+            """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                parent_id INTEGER REFERENCES parents(id),
+                age INTEGER CHECK (age >= 18)
+            )
+            """
+        )
+        conn.execute("INSERT INTO parents (id) VALUES (1)")
+        conn.execute("INSERT INTO items (id, email, parent_id, age) VALUES (1, 'a@example.com', 1, 25)")
+
+        # 1. UNIQUE constraint violation -> DuplicateRecordError
+        with pytest.raises(sqlite3.IntegrityError) as unique_exc:
+            conn.execute("INSERT INTO items (id, email, parent_id, age) VALUES (2, 'a@example.com', 1, 30)")
+        assert isinstance(map_integrity_error(unique_exc.value), DuplicateRecordError)
+
+        # 2. PRIMARY KEY constraint violation -> DuplicateRecordError
+        with pytest.raises(sqlite3.IntegrityError) as pk_exc:
+            conn.execute("INSERT INTO items (id, email, parent_id, age) VALUES (1, 'b@example.com', 1, 30)")
+        assert isinstance(map_integrity_error(pk_exc.value), DuplicateRecordError)
+
+        # 3. NOT NULL constraint violation -> preserved sqlite3.IntegrityError
+        with pytest.raises(sqlite3.IntegrityError) as nn_exc:
+            conn.execute("INSERT INTO items (id, email, parent_id, age) VALUES (3, NULL, 1, 30)")
+        mapped_nn = map_integrity_error(nn_exc.value)
+        assert mapped_nn is nn_exc.value
+        assert not isinstance(mapped_nn, DuplicateRecordError)
+
+        # 4. FOREIGN KEY constraint violation -> preserved sqlite3.IntegrityError
+        with pytest.raises(sqlite3.IntegrityError) as fk_exc:
+            conn.execute("INSERT INTO items (id, email, parent_id, age) VALUES (4, 'fk@example.com', 999, 30)")
+        mapped_fk = map_integrity_error(fk_exc.value)
+        assert mapped_fk is fk_exc.value
+        assert not isinstance(mapped_fk, DuplicateRecordError)
+
+        # 5. CHECK constraint violation -> preserved sqlite3.IntegrityError
+        with pytest.raises(sqlite3.IntegrityError) as chk_exc:
+            conn.execute("INSERT INTO items (id, email, parent_id, age) VALUES (5, 'chk@example.com', 1, 10)")
+        mapped_chk = map_integrity_error(chk_exc.value)
+        assert mapped_chk is chk_exc.value
+        assert not isinstance(mapped_chk, DuplicateRecordError)
+    finally:
+        conn.close()
+
+
+def test_database_url_precedence_over_database_path(tmp_path, monkeypatch):
+    """When db_path is omitted, DATABASE_URL selects PostgreSQL and overrides DATABASE_PATH."""
+    sqlite_file = tmp_path / "ignored_when_pg.db"
+    monkeypatch.setenv("DATABASE_PATH", str(sqlite_file))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-pooler.aws.neon.tech/neondb?sslmode=require")
+
+    assert resolve_database_dialect() == DIALECT_POSTGRESQL
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert resolve_database_dialect() == DIALECT_SQLITE
+
+
+def test_sqlite_shared_memory_connection_lifecycle_not_closed_and_rolls_back():
+    """Shared :memory: connections remain open across success and rolled-back exceptions."""
+    mem_conn = create_sqlite_connection(":memory:")
+    try:
+        mem_conn.execute("CREATE TABLE t (val TEXT)")
+
+        with database_connection(shared_memory_conn=mem_conn) as (conn, dialect):
+            assert conn is mem_conn
+            assert dialect == DIALECT_SQLITE
+            conn.execute("INSERT INTO t (val) VALUES ('committed')")
+
+        # Still open and committed row is visible
+        assert mem_conn.execute("SELECT val FROM t").fetchall()[0][0] == "committed"
+
+        with pytest.raises(RuntimeError, match="force rollback"):
+            with database_connection(shared_memory_conn=mem_conn) as (conn, dialect):
+                assert conn is mem_conn
+                conn.execute("INSERT INTO t (val) VALUES ('rolled_back')")
+                raise RuntimeError("force rollback")
+
+        # Still open and rolled-back row was not persisted
+        rows = [row[0] for row in mem_conn.execute("SELECT val FROM t").fetchall()]
+        assert rows == ["committed"]
+    finally:
+        mem_conn.close()
+
+
+def test_sqlite_file_connection_lifecycle_closes_and_rolls_back(tmp_path, monkeypatch):
+    """File-backed SQLite connections close on both success and exception, rolling back on error."""
+    db_file = tmp_path / "lifecycle.db"
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_PATH", str(db_file))
+
+    setup_conn = create_sqlite_connection(str(db_file))
+    setup_conn.execute("CREATE TABLE items (name TEXT)")
+    setup_conn.commit()
+    setup_conn.close()
+
+    tracked = []
+
+    class TrackedConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self.closed = False
+            self.rolled_back = False
+            self.committed = False
+
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+
+        def commit(self):
+            self.committed = True
+            return self._inner.commit()
+
+        def rollback(self):
+            self.rolled_back = True
+            return self._inner.rollback()
+
+        def close(self):
+            self.closed = True
+            return self._inner.close()
+
+    def _tracked_factory(path):
+        wrapper = TrackedConn(create_sqlite_connection(path))
+        tracked.append(wrapper)
+        return wrapper
+
+    with patch("app.storage.db_config.create_sqlite_connection", side_effect=_tracked_factory):
+        with database_connection() as (conn, dialect):
+            assert dialect == DIALECT_SQLITE
+            conn.execute("INSERT INTO items (name) VALUES ('ok')")
+
+        assert tracked[-1].committed is True
+        assert tracked[-1].rolled_back is False
+        assert tracked[-1].closed is True
+
+        with pytest.raises(RuntimeError, match="sqlite error"):
+            with database_connection() as (conn, dialect):
+                conn.execute("INSERT INTO items (name) VALUES ('fail')")
+                raise RuntimeError("sqlite error")
+
+        assert tracked[-1].committed is False
+        assert tracked[-1].rolled_back is True
+        assert tracked[-1].closed is True
+
+    verify_conn = create_sqlite_connection(str(db_file))
+    try:
+        names = [row[0] for row in verify_conn.execute("SELECT name FROM items").fetchall()]
+        assert names == ["ok"]
+    finally:
+        verify_conn.close()

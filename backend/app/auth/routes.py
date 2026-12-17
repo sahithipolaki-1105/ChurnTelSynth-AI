@@ -3,11 +3,11 @@ ChurnTelSynth AI - Authentication API Routes
 Provides registration, login, logout, and current-user session endpoints.
 """
 
-import sqlite3
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
+from ..storage.db_config import DuplicateRecordError
 from .models import UserRepository, get_user_repository
 from .schemas import AuthResponse, MessageResponse, UserLoginRequest, UserRegisterRequest, UserResponse
 from .security import (
@@ -57,7 +57,7 @@ def register_user(
             email=req.email,
             password_hash=password_hash,
         )
-    except sqlite3.IntegrityError:
+    except DuplicateRecordError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists.",
