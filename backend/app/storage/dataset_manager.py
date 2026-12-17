@@ -10,13 +10,19 @@ import sqlite3
 import threading
 import zlib
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-# Default path points to backend/churn_synth.db regardless of current working directory
-DB_PATH = str(Path(__file__).resolve().parent.parent.parent / "churn_synth.db")
+from .db_config import (
+    create_sqlite_connection,
+    enable_wal_mode,
+    get_database_path,
+    resolve_database_path,
+)
+
+# Default path resolves DATABASE_PATH or falls back to backend/churn_synth.db
+DB_PATH = get_database_path()
 
 _TELECOM_DTYPES = {
     "Customer_ID": "string",
@@ -42,22 +48,18 @@ _TELECOM_DTYPES = {
 class DatasetManager:
     """Thread-safe, SQLite-backed, user-isolated dataset and evaluation store."""
 
-    def __init__(self, db_path: str = DB_PATH):
-        self.db_path = db_path
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = resolve_database_path(db_path)
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         if self.db_path == ":memory:":
-            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
+            self._conn = create_sqlite_connection(":memory:")
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
-        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        return create_sqlite_connection(self.db_path)
 
     def _close_connection(self, conn: sqlite3.Connection) -> None:
         if self._conn is None:
@@ -72,7 +74,7 @@ class DatasetManager:
             conn = self._get_connection()
             try:
                 if self._conn is None:
-                    conn.execute("PRAGMA journal_mode = WAL")
+                    enable_wal_mode(conn, self.db_path)
 
                 with conn:
                     # 1. Ensure legacy history table exists
