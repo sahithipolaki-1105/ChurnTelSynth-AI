@@ -33,3 +33,5 @@ Thumbs.db
 *.env
 backend/.env
 backend/*.env
+# Local database backups
+database_backups/
