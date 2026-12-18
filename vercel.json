@@ -5,7 +5,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 300,
-      "excludeFiles": "{backend/tests/**,backend/venv/**,backend/*.db,backend/*.env,*.db,*.sqlite3,.env,database_backups/**,frontend/**}"
+      "excludeFiles": "{backend/tests/**,backend/venv/**,backend/*.db,backend/*.env,*.db,*.sqlite3,.env,database_backups/**,frontend/**,**/__pycache__/**,**/*.pyc}"
     }
   },
   "rewrites": [
